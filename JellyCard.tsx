@@ -1,13 +1,11 @@
 import React from 'react';
 import { StyleSheet, View, Dimensions } from 'react-native';
 import Animated, {
-  useAnimatedGestureHandler,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
-  runOnJS,
 } from 'react-native-reanimated';
-import { PanGestureHandler } from 'react-native-gesture-handler';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -23,8 +21,8 @@ const SPRING_CONFIG = {
 export default function JellyCard() {
   const translateX = useSharedValue(0);
   const translateY = useSharedValue(0);
-  const velocityX = useSharedValue(0);
-  const velocityY = useSharedValue(0);
+  const startX = useSharedValue(0);
+  const startY = useSharedValue(0);
 
   // 歪み用の値（カードの各部分が異なる速度で動く）
   const skewX = useSharedValue(0);
@@ -32,19 +30,15 @@ export default function JellyCard() {
   const scaleX = useSharedValue(1);
   const scaleY = useSharedValue(1);
 
-  const gestureHandler = useAnimatedGestureHandler({
-    onStart: (_, ctx: any) => {
-      ctx.startX = translateX.value;
-      ctx.startY = translateY.value;
-    },
-    onActive: (event, ctx: any) => {
+  const panGesture = Gesture.Pan()
+    .onStart(() => {
+      startX.value = translateX.value;
+      startY.value = translateY.value;
+    })
+    .onUpdate((event) => {
       // カードの位置を更新
-      translateX.value = ctx.startX + event.translationX;
-      translateY.value = ctx.startY + event.translationY;
-
-      // 速度に基づいて歪みを計算
-      velocityX.value = event.velocityX;
-      velocityY.value = event.velocityY;
+      translateX.value = startX.value + event.translationX;
+      translateY.value = startY.value + event.translationY;
 
       // スワイプの速度と方向に応じて歪みを適用
       const velocityFactor = 0.0003;
@@ -55,8 +49,8 @@ export default function JellyCard() {
       const stretchFactor = 0.00005;
       scaleX.value = 1 + Math.abs(event.velocityX) * stretchFactor;
       scaleY.value = 1 + Math.abs(event.velocityY) * stretchFactor;
-    },
-    onEnd: (event) => {
+    })
+    .onEnd((event) => {
       // 元の位置に戻る（スプリングアニメーション）
       translateX.value = withSpring(0, {
         ...SPRING_CONFIG,
@@ -84,8 +78,7 @@ export default function JellyCard() {
         ...SPRING_CONFIG,
         damping: 10,
       });
-    },
-  });
+    });
 
   const animatedStyle = useAnimatedStyle(() => {
     return {
@@ -102,13 +95,13 @@ export default function JellyCard() {
 
   return (
     <View style={styles.container}>
-      <PanGestureHandler onGestureEvent={gestureHandler}>
+      <GestureDetector gesture={panGesture}>
         <Animated.View style={[styles.card, animatedStyle]}>
           <View style={styles.cardContent}>
             {/* カードの内容 */}
           </View>
         </Animated.View>
-      </PanGestureHandler>
+      </GestureDetector>
     </View>
   );
 }

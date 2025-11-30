@@ -10,6 +10,92 @@ export interface GemItem {
 }
 
 const COLLECTION_KEY = 'jelly_gem_collection';
+const LAST_SESSION_KEY = 'jelly_last_session';
+const PURUN_STATE_KEY = 'jelly_purun_state';
+
+// ぷるんの状態
+export interface PurunState {
+  lastSessionAt: string;  // 最後のセッション日時
+  hydration: number;      // 潤い度 0-100
+  consecutiveDays: number; // 連続日数
+}
+
+// 最後のセッションを記録
+export async function recordSession(): Promise<void> {
+  try {
+    const now = new Date().toISOString();
+    await AsyncStorage.setItem(LAST_SESSION_KEY, now);
+    
+    // 潤い度を回復
+    const state = await getPurunState();
+    state.hydration = 100;
+    state.lastSessionAt = now;
+    
+    // 連続日数を計算
+    const lastDate = new Date(state.lastSessionAt);
+    const today = new Date();
+    const diffDays = Math.floor((today.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
+    if (diffDays <= 1) {
+      state.consecutiveDays++;
+    } else {
+      state.consecutiveDays = 1;
+    }
+    
+    await AsyncStorage.setItem(PURUN_STATE_KEY, JSON.stringify(state));
+  } catch (error) {
+    console.log('Error recording session:', error);
+  }
+}
+
+// ぷるんの状態を取得
+export async function getPurunState(): Promise<PurunState> {
+  try {
+    const json = await AsyncStorage.getItem(PURUN_STATE_KEY);
+    if (json) {
+      const state: PurunState = JSON.parse(json);
+      
+      // 時間経過による潤い度の減少を計算
+      const lastSession = new Date(state.lastSessionAt);
+      const now = new Date();
+      const hoursAgo = (now.getTime() - lastSession.getTime()) / (1000 * 60 * 60);
+      
+      // 1時間ごとに2%減少、最低10%
+      const hydrationLoss = Math.floor(hoursAgo * 2);
+      state.hydration = Math.max(10, 100 - hydrationLoss);
+      
+      return state;
+    }
+    
+    // 初回：元気な状態
+    return {
+      lastSessionAt: new Date().toISOString(),
+      hydration: 100,
+      consecutiveDays: 0,
+    };
+  } catch (error) {
+    console.log('Error getting purun state:', error);
+    return {
+      lastSessionAt: new Date().toISOString(),
+      hydration: 100,
+      consecutiveDays: 0,
+    };
+  }
+}
+
+// 何日放置されているか
+export async function getDaysAbandoned(): Promise<number> {
+  try {
+    const lastSession = await AsyncStorage.getItem(LAST_SESSION_KEY);
+    if (!lastSession) return 0;
+    
+    const lastDate = new Date(lastSession);
+    const now = new Date();
+    const diffDays = Math.floor((now.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
+    return diffDays;
+  } catch (error) {
+    return 0;
+  }
+}
 
 // コレクションを取得
 export async function getCollection(): Promise<GemItem[]> {
@@ -90,26 +176,30 @@ export const GEM_COLORS = {
   morning: {
     primary: '#f97316',
     gradient: ['#fbbf24', '#f97316', '#ea580c'],
-    emoji: '🔶',
-    name: 'Morning Amber',
+    emoji: '🌟',
+    name: 'Sunstone',
+    effect: '光の粒子が増える',
   },
   afternoon: {
     primary: '#06b6d4',
     gradient: ['#22d3ee', '#06b6d4', '#0891b2'],
     emoji: '💎',
-    name: 'Afternoon Crystal',
+    name: 'Crystal',
+    effect: '泡が浮かぶ',
   },
   evening: {
     primary: '#a855f7',
     gradient: ['#c084fc', '#a855f7', '#9333ea'],
     emoji: '💜',
-    name: 'Evening Amethyst',
+    name: 'Amethyst',
+    effect: 'オーロラが現れる',
   },
   night: {
     primary: '#6366f1',
     gradient: ['#818cf8', '#6366f1', '#4f46e5'],
-    emoji: '🔮',
-    name: 'Night Sapphire',
+    emoji: '🌙',
+    name: 'Moonstone',
+    effect: '星空が輝く',
   },
 };
 

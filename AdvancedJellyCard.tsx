@@ -24,9 +24,15 @@ import {
   generateExhaleSound,
   generateSoftBell,
 } from './SoundGenerator';
-import { addGem, getStats } from './CollectionStore';
+import { addGem, getStats, getPurunState, recordSession, PurunState } from './CollectionStore';
 import { GemGallery } from './GemGallery';
-import { ShareCard, SimpleShareCard, ShareCardRef } from './ShareCard';
+import { ShareCard, ShareCardRef } from './ShareCard';
+import { HomeBackground } from './HomeBackground';
+import { 
+  requestNotificationPermission, 
+  scheduleDehydrationNotifications,
+  sendStreakNotification,
+} from './NotificationService';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -206,6 +212,17 @@ export default function AdvancedJellyCard() {
     totalMinutes: 0,
     streakDays: 0,
   });
+
+  // ぷるんの状態（放置ペナルティ）
+  const [purunState, setPurunState] = useState<PurunState>({
+    lastSessionAt: new Date().toISOString(),
+    hydration: 100,
+    consecutiveDays: 0,
+  });
+  const [isDehydrated, setIsDehydrated] = useState(false); // 乾燥状態
+  const [isReviving, setIsReviving] = useState(false); // 復活中
+  const reviveScale = useSharedValue(1);
+  const reviveOpacity = useSharedValue(1);
   
   // 時間帯を定期的にチェック（1分ごと）
   useEffect(() => {
@@ -219,6 +236,26 @@ export default function AdvancedJellyCard() {
     const interval = setInterval(checkTime, 60000); // 1分ごと
     return () => clearInterval(interval);
   }, [timeOfDay]);
+
+  // ぷるんの状態を読み込み & 通知セットアップ
+  useEffect(() => {
+    const initialize = async () => {
+      // ぷるんの状態を読み込み
+      const state = await getPurunState();
+      setPurunState(state);
+      
+      // 潤い度が50%以下なら乾燥状態
+      if (state.hydration < 50) {
+        setIsDehydrated(true);
+        reviveScale.value = 0.85;
+        reviveOpacity.value = 0.6;
+      }
+      
+      // 通知の許可をリクエスト
+      await requestNotificationPermission();
+    };
+    initialize();
+  }, []);
 
   // 音声プレイヤー
   const soundsRef = useRef<{
@@ -370,6 +407,21 @@ export default function AdvancedJellyCard() {
       // シェア用の統計を更新
       const stats = await getStats();
       setShareStats(stats);
+      // 背景を更新
+      setBgKey(prev => prev + 1);
+      // セッションを記録（潤い度回復）
+      await recordSession();
+      const newState = await getPurunState();
+      setPurunState(newState);
+      
+      // 次回の乾燥通知をスケジュール
+      await scheduleDehydrationNotifications();
+      
+      // 連続日数達成の通知
+      if (newState.consecutiveDays === 3 || newState.consecutiveDays === 7 || newState.consecutiveDays === 30) {
+        await sendStreakNotification(newState.consecutiveDays);
+      }
+      
       console.log('Gem saved!');
     } catch (error) {
       console.log('Error saving gem:', error);
@@ -393,14 +445,46 @@ export default function AdvancedJellyCard() {
   }, [celebrationScale, celebrationOpacity, playSound, timeOfDay]);
 
   // セッション開始
-  const startSession = useCallback(() => {
+  const startSession = useCallback(async () => {
+    // 乾燥状態からの復活演出
+    if (isDehydrated) {
+      setIsReviving(true);
+      
+      // パンッ！と復活
+      reviveScale.value = withSequence(
+        withTiming(1.3, { duration: 200 }),
+        withSpring(1, { damping: 8, stiffness: 150 })
+      );
+      reviveOpacity.value = withTiming(1, { duration: 300 });
+      
+      // 振動
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      playSound('purun');
+      
+      // 状態更新
+      setIsDehydrated(false);
+      await recordSession();
+      const newState = await getPurunState();
+      setPurunState(newState);
+      
+      // 少し待ってから開始
+      setTimeout(() => {
+        setIsReviving(false);
+        startBreathingSession();
+      }, 800);
+    } else {
+      startBreathingSession();
+    }
+  }, [isDehydrated, playSound, reviveScale, reviveOpacity]);
+
+  // 呼吸セッション開始
+  const startBreathingSession = useCallback(() => {
     setIsActive(true);
     setIsCompleted(false);
     setCurrentBreath(0);
     celebrationOpacity.value = 0;
-    sessionStartRef.current = new Date(); // セッション開始時間を記録
+    sessionStartRef.current = new Date();
     
-    // 少し待ってから開始
     setTimeout(() => {
       runBreathCycle(0);
     }, 500);
@@ -625,21 +709,30 @@ export default function AdvancedJellyCard() {
     };
   });
 
+  // 背景を更新するためのキー（宝石取得時に再レンダリング）
+  const [bgKey, setBgKey] = useState(0);
+
   return (
     <View style={[styles.container, { backgroundColor: theme.background[0] }]}>
-      {/* 時間帯表示 */}
-      <View style={styles.timeIndicator}>
-        <Text style={styles.timeEmoji}>{theme.emoji}</Text>
-        <Text style={[styles.timeLabel, { color: theme.primary }]}>{theme.label}</Text>
-      </View>
+      {/* ぷるんの住処（背景） */}
+      <HomeBackground key={bgKey} timeOfDay={timeOfDay} />
       
-      {/* ギャラリーボタン */}
-      <TouchableOpacity 
-        style={[styles.galleryButton, { borderColor: theme.primary }]}
-        onPress={() => setShowGallery(true)}
-      >
-        <Text style={styles.galleryButtonText}>💎</Text>
-      </TouchableOpacity>
+      {/* ミニマルなトップバー */}
+      <View style={styles.topBar}>
+        <TouchableOpacity 
+          style={styles.topButton}
+          onPress={() => setShowSettings(true)}
+        >
+          <Text style={styles.topButtonText}>⚙️</Text>
+        </TouchableOpacity>
+        
+        <TouchableOpacity 
+          style={styles.topButton}
+          onPress={() => setShowGallery(true)}
+        >
+          <Text style={styles.topButtonText}>💎</Text>
+        </TouchableOpacity>
+      </View>
       
       <GestureDetector gesture={panGesture}>
         <Animated.View style={[styles.cardContainer, cardStyle, glowStyle]}>
@@ -657,19 +750,28 @@ export default function AdvancedJellyCard() {
             {/* テーマカラーの縁取り */}
             <View style={[styles.rainbowBorder, { borderColor: `${theme.primary}80` }]} />
             
-            <View style={styles.cardContent}>
+            <TouchableOpacity 
+              style={styles.cardContent}
+              onPress={() => {
+                if (!isActive && !isCompleted) {
+                  startSession();
+                }
+              }}
+              activeOpacity={0.9}
+            >
               {/* かわいいゼリーの顔 */}
-              <JellyFace breathProgress={breathProgress} theme={theme} />
+              <JellyFace 
+                breathProgress={breathProgress} 
+                breathPhase={breathPhase}
+                theme={theme}
+                isActive={isActive}
+                isCompleted={isCompleted}
+                isDehydrated={isDehydrated}
+                isReviving={isReviving}
+                hydration={purunState.hydration}
+              />
               
-              {!isCompleted ? (
-                <>
-                  <Text style={styles.subtitle}>✨ 一緒に呼吸しよう ✨</Text>
-                  {mode === 'count' && isActive && (
-                    <ProgressDots current={currentBreath} total={breathCount} theme={theme} />
-                  )}
-                  <BreathIndicator breathPhase={breathPhase} breathProgress={breathProgress} />
-                </>
-              ) : (
+              {isCompleted && (
                 <CelebrationView 
                   onRestart={startSession} 
                   onViewGems={() => setShowGallery(true)}
@@ -678,53 +780,25 @@ export default function AdvancedJellyCard() {
                   theme={theme} 
                 />
               )}
-            </View>
+            </TouchableOpacity>
           </Animated.View>
         </Animated.View>
       </GestureDetector>
       
-      {/* モード切り替え & 操作ガイド */}
-      <View style={styles.bottomPanel}>
-        <View style={styles.modeToggle}>
-          <TouchableOpacity
-            style={[styles.modeButton, mode === 'count' && { backgroundColor: theme.primary }]}
-            onPress={() => { setMode('count'); resetSession(); }}
-          >
-            <Text style={[styles.modeButtonText, mode === 'count' && styles.modeButtonTextActive]}>
-              {breathCount}回
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.modeButton, mode === 'infinite' && { backgroundColor: theme.primary }]}
-            onPress={() => { setMode('infinite'); resetSession(); }}
-          >
-            <Text style={[styles.modeButtonText, mode === 'infinite' && styles.modeButtonTextActive]}>
-              ∞ 無限
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.settingsButton}
-            onPress={() => setShowSettings(true)}
-          >
-            <Text style={styles.settingsButtonText}>⚙️</Text>
-          </TouchableOpacity>
+      {/* 進捗表示（アクティブ時のみ） */}
+      {mode === 'count' && isActive && (
+        <View style={styles.progressBar}>
+          {Array.from({ length: breathCount }).map((_, i) => (
+            <View
+              key={i}
+              style={[
+                styles.progressDot,
+                { backgroundColor: i <= currentBreath ? theme.primary : 'rgba(255,255,255,0.2)' },
+              ]}
+            />
+          ))}
         </View>
-        
-        {!isActive && !isCompleted && (
-          <TouchableOpacity 
-            style={[styles.startButton, { backgroundColor: theme.primary, shadowColor: theme.primary }]} 
-            onPress={startSession}
-          >
-            <Text style={styles.startButtonText}>▶️ 開始</Text>
-          </TouchableOpacity>
-        )}
-        
-        <View style={styles.guide}>
-          <Text style={styles.guideText}>👆 タッチで振動</Text>
-          <Text style={styles.guideText}>👋 スワイプで発光</Text>
-          <Text style={styles.guideText}>✋ 離すとぷるん</Text>
-        </View>
-      </View>
+      )}
       
       {/* 宝石ギャラリー */}
       <GemGallery 
@@ -1105,131 +1179,289 @@ const settingsStyles = StyleSheet.create({
 });
 
 // かわいいゼリーの顔
-function JellyFace({ breathProgress, theme }: { 
+function JellyFace({ breathProgress, theme, isActive, isCompleted, isDehydrated, isReviving, hydration, breathPhase }: { 
   breathProgress: SharedValue<number>; 
   theme: ColorTheme;
+  isActive: boolean;
+  isCompleted: boolean;
+  isDehydrated: boolean;
+  isReviving: boolean;
+  hydration: number;
+  breathPhase: SharedValue<number>; // 0=吸う, 1=止める, 2=吐く
 }) {
-  // 目のアニメーション（呼吸に合わせてキラキラ）
-  const eyeStyle = useAnimatedStyle(() => {
-    const eyeScale = interpolate(breathProgress.value, [0, 0.5, 1], [1, 1.1, 1]);
+  // 起きる演出用
+  const wakeUpScale = useSharedValue(1);
+  const surpriseY = useSharedValue(0);
+
+  // isActiveが変わったら起きる演出
+  React.useEffect(() => {
+    if (isActive) {
+      // 驚いてジャンプ！
+      surpriseY.value = withSequence(
+        withTiming(-20, { duration: 150 }),
+        withSpring(0, { damping: 8, stiffness: 200 })
+      );
+      // 少し膨らむ
+      wakeUpScale.value = withSequence(
+        withTiming(1.1, { duration: 100 }),
+        withSpring(1, { damping: 12 })
+      );
+    }
+  }, [isActive]);
+
+  // 驚きジャンプ
+  const jumpStyle = useAnimatedStyle(() => {
     return {
-      transform: [{ scale: eyeScale }],
+      transform: [
+        { translateY: surpriseY.value },
+        { scale: wakeUpScale.value },
+      ],
     };
   });
 
-  // ほっぺのアニメーション
-  const cheekStyle = useAnimatedStyle(() => {
-    const cheekOpacity = interpolate(breathProgress.value, [0, 1], [0.4, 0.8]);
-    const cheekScale = interpolate(breathProgress.value, [0, 1], [0.9, 1.1]);
+  // 乾燥状態の見た目
+  const dehydratedStyle = useAnimatedStyle(() => {
+    if (isDehydrated && !isReviving) {
+      return {
+        opacity: 0.6,
+        transform: [{ scale: 0.9 }],
+      };
+    }
+    if (isReviving) {
+      return {
+        opacity: 1,
+        transform: [{ scale: 1.1 }],
+      };
+    }
     return {
-      opacity: cheekOpacity,
-      transform: [{ scale: cheekScale }],
+      opacity: 1,
+      transform: [{ scale: 1 }],
     };
   });
 
-  // 口のアニメーション（息を吸う/吐く）
-  const mouthStyle = useAnimatedStyle(() => {
-    const mouthHeight = interpolate(breathProgress.value, [0, 0.5, 1], [8, 16, 12]);
-    const mouthWidth = interpolate(breathProgress.value, [0, 0.5, 1], [20, 12, 16]);
+  // オノマトペのアニメーション
+  const onomatopoeiaStyle = useAnimatedStyle(() => {
+    const opacity = interpolate(breathProgress.value, [0, 0.3, 0.7, 1], [0, 1, 1, 0]);
+    const scale = interpolate(breathProgress.value, [0, 0.5, 1], [0.8, 1.1, 0.9]);
     return {
-      width: mouthWidth,
-      height: mouthHeight,
-      borderRadius: mouthHeight / 2,
+      opacity: isActive ? opacity : 0,
+      transform: [{ scale }],
     };
   });
+
+  // 現在の表情を決定
+  const getExpression = () => {
+    if (isDehydrated && !isReviving) return { emoji: '😢', text: '' };
+    if (isReviving) return { emoji: '😲', text: '!' };
+    if (isCompleted) return { emoji: '😌', text: '♪' };
+    if (!isActive) return { emoji: '😪', text: 'zZ...' };
+    
+    // 呼吸中の表情
+    const phase = breathPhase.value;
+    if (phase === 0) return { emoji: '😮', text: '' }; // 吸う
+    if (phase === 1) return { emoji: '😌', text: '' }; // 止める
+    return { emoji: '☺️', text: '' }; // 吐く
+  };
+
+  // 現在のオノマトペを決定
+  const getOnomatopoeia = () => {
+    const phase = breathPhase.value;
+    if (phase === 0) return 'Suuuu...';
+    if (phase === 1) return '...';
+    return 'Haaaa...';
+  };
 
   return (
-    <View style={jellyFaceStyles.container}>
-      {/* 顔全体 */}
-      <View style={jellyFaceStyles.face}>
-        {/* 目 */}
-        <View style={jellyFaceStyles.eyes}>
-          <Animated.View style={[jellyFaceStyles.eye, eyeStyle]}>
-            <View style={jellyFaceStyles.eyeInner}>
-              <View style={jellyFaceStyles.eyeShine} />
-            </View>
-          </Animated.View>
-          <Animated.View style={[jellyFaceStyles.eye, eyeStyle]}>
-            <View style={jellyFaceStyles.eyeInner}>
-              <View style={jellyFaceStyles.eyeShine} />
-            </View>
-          </Animated.View>
-        </View>
-
-        {/* ほっぺ */}
-        <View style={jellyFaceStyles.cheeks}>
-          <Animated.View style={[jellyFaceStyles.cheek, { backgroundColor: `${theme.primary}60` }, cheekStyle]} />
-          <Animated.View style={[jellyFaceStyles.cheek, { backgroundColor: `${theme.primary}60` }, cheekStyle]} />
-        </View>
-
-        {/* 口 */}
-        <Animated.View style={[jellyFaceStyles.mouth, mouthStyle]} />
-      </View>
+    <Animated.View style={[jellyFaceStyles.container, jumpStyle, dehydratedStyle]}>
+      {/* オノマトペ */}
+      {isActive && (
+        <Animated.Text style={[jellyFaceStyles.onomatopoeia, { color: theme.primary }, onomatopoeiaStyle]}>
+          {getOnomatopoeia()}
+        </Animated.Text>
+      )}
+      
+      {/* 絵文字の顔 */}
+      <ExpressionFace 
+        isActive={isActive}
+        isCompleted={isCompleted}
+        isDehydrated={isDehydrated}
+        isReviving={isReviving}
+        breathPhase={breathPhase}
+        breathProgress={breathProgress}
+        theme={theme}
+      />
 
       {/* 名前 */}
-      <Text style={[jellyFaceStyles.name, { color: theme.primary }]}>ぷるん</Text>
-    </View>
+      <Text style={[
+        jellyFaceStyles.name, 
+        { color: isDehydrated ? '#9ca3af' : theme.primary }
+      ]}>
+        ぷるん
+      </Text>
+      
+      {/* 状態メッセージ */}
+      {isDehydrated && !isReviving && (
+        <View style={jellyFaceStyles.dehydratedMessage}>
+          <Text style={jellyFaceStyles.dehydratedEmoji}>💧</Text>
+          <Text style={jellyFaceStyles.dehydratedText}>
+            乾いちゃった...
+          </Text>
+          <Text style={jellyFaceStyles.tapToRevive}>
+            タップして潤してね
+          </Text>
+        </View>
+      )}
+      
+      {isReviving && (
+        <Text style={jellyFaceStyles.revivingText}>
+          ✨ ぷるん！ ✨
+        </Text>
+      )}
+      
+      {!isActive && !isCompleted && !isDehydrated && (
+        <Text style={jellyFaceStyles.tapHint}>tap to wake up</Text>
+      )}
+      
+      {/* 潤いバー（乾燥時のみ表示） */}
+      {isDehydrated && (
+        <View style={jellyFaceStyles.hydrationBar}>
+          <View style={[
+            jellyFaceStyles.hydrationFill, 
+            { width: `${hydration}%`, backgroundColor: hydration < 30 ? '#ef4444' : '#3b82f6' }
+          ]} />
+        </View>
+      )}
+    </Animated.View>
   );
 }
+
+// 絵文字表情コンポーネント
+function ExpressionFace({
+  isActive,
+  isCompleted,
+  isDehydrated,
+  isReviving,
+  breathPhase,
+  breathProgress,
+  theme,
+}: {
+  isActive: boolean;
+  isCompleted: boolean;
+  isDehydrated: boolean;
+  isReviving: boolean;
+  breathPhase: SharedValue<number>;
+  breathProgress: SharedValue<number>;
+  theme: ColorTheme;
+}) {
+  // 表情アニメーション
+  const faceScale = useAnimatedStyle(() => {
+    const scale = interpolate(breathProgress.value, [0, 0.5, 1], [1, 1.15, 1.05]);
+    return {
+      transform: [{ scale: isActive ? scale : 1 }],
+    };
+  });
+
+  // 表情を決定
+  const getEmoji = () => {
+    if (isDehydrated && !isReviving) return '😢';
+    if (isReviving) return '😲';
+    if (isCompleted) return '😌';
+    if (!isActive) return '😪';
+    return '😮'; // デフォルト（吸う時）
+  };
+
+  return (
+    <Animated.View style={[expressionStyles.container, faceScale]}>
+      <Text style={expressionStyles.emoji}>{getEmoji()}</Text>
+      
+      {/* 寝てる時のzzz */}
+      {!isActive && !isCompleted && !isDehydrated && (
+        <Text style={expressionStyles.sleepText}>zZ...</Text>
+      )}
+    </Animated.View>
+  );
+}
+
+const expressionStyles = StyleSheet.create({
+  container: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emoji: {
+    fontSize: 80,
+    textShadowColor: 'rgba(0, 0, 0, 0.1)',
+    textShadowOffset: { width: 0, height: 4 },
+    textShadowRadius: 8,
+  },
+  sleepText: {
+    position: 'absolute',
+    top: -10,
+    right: -30,
+    fontSize: 20,
+    color: 'rgba(255, 255, 255, 0.6)',
+  },
+});
 
 const jellyFaceStyles = StyleSheet.create({
   container: {
     alignItems: 'center',
     marginBottom: 16,
   },
-  face: {
-    width: 120,
-    height: 100,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  eyes: {
-    flexDirection: 'row',
-    gap: 28,
+  onomatopoeia: {
+    fontSize: 24,
+    fontWeight: '300',
+    fontStyle: 'italic',
+    letterSpacing: 2,
     marginBottom: 8,
-  },
-  eye: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: '#1a1a2e',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  eyeInner: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: '#2a2a4e',
-    justifyContent: 'flex-start',
-    alignItems: 'flex-end',
-    padding: 4,
-  },
-  eyeShine: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: '#fff',
-  },
-  cheeks: {
-    position: 'absolute',
-    flexDirection: 'row',
-    gap: 60,
-    top: 35,
-  },
-  cheek: {
-    width: 20,
-    height: 12,
-    borderRadius: 6,
-  },
-  mouth: {
-    backgroundColor: '#1a1a2e',
-    marginTop: 4,
+    textShadowColor: 'rgba(0, 0, 0, 0.2)',
+    textShadowOffset: { width: 0, height: 2 },
+    textShadowRadius: 4,
   },
   name: {
     fontSize: 24,
     fontWeight: '800',
+    marginTop: 12,
+  },
+  tapHint: {
+    fontSize: 12,
+    color: 'rgba(255,255,255,0.4)',
+    marginTop: 4,
+  },
+  dehydratedMessage: {
+    alignItems: 'center',
     marginTop: 8,
+  },
+  dehydratedEmoji: {
+    fontSize: 24,
+    marginBottom: 4,
+  },
+  dehydratedText: {
+    fontSize: 14,
+    color: '#9ca3af',
+    fontWeight: '600',
+  },
+  tapToRevive: {
+    fontSize: 11,
+    color: '#6b7280',
+    marginTop: 4,
+  },
+  revivingText: {
+    fontSize: 18,
+    color: '#22c55e',
+    fontWeight: '800',
+    marginTop: 8,
+  },
+  hydrationBar: {
+    width: 80,
+    height: 6,
+    backgroundColor: 'rgba(255,255,255,0.2)',
+    borderRadius: 3,
+    marginTop: 8,
+    overflow: 'hidden',
+  },
+  hydrationFill: {
+    height: '100%',
+    borderRadius: 3,
   },
 });
 
@@ -1511,33 +1743,24 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-  timeIndicator: {
+  topBar: {
     position: 'absolute',
-    top: 60,
-    alignItems: 'center',
-  },
-  timeEmoji: {
-    fontSize: 32,
-    marginBottom: 4,
-  },
-  timeLabel: {
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  galleryButton: {
-    position: 'absolute',
-    top: 60,
+    top: 50,
+    left: 20,
     right: 20,
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  topButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    borderWidth: 2,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  galleryButtonText: {
-    fontSize: 24,
+  topButtonText: {
+    fontSize: 20,
   },
   cardContainer: {
     width: 280,
@@ -1620,71 +1843,15 @@ const styles = StyleSheet.create({
     color: '#6b7280',
     fontWeight: '500',
   },
-  bottomPanel: {
+  progressBar: {
     position: 'absolute',
-    bottom: 40,
-    alignItems: 'center',
-    gap: 16,
-  },
-  modeToggle: {
+    bottom: 80,
     flexDirection: 'row',
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    borderRadius: 24,
-    padding: 4,
+    gap: 8,
   },
-  modeButton: {
-    paddingHorizontal: 20,
-    paddingVertical: 10,
-    borderRadius: 20,
-  },
-  modeButtonActive: {
-    backgroundColor: '#a855f7',
-  },
-  modeButtonText: {
-    color: 'rgba(255, 255, 255, 0.5)',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  modeButtonTextActive: {
-    color: '#fff',
-  },
-  settingsButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  settingsButtonText: {
-    fontSize: 20,
-  },
-  startButton: {
-    backgroundColor: '#a855f7',
-    paddingHorizontal: 32,
-    paddingVertical: 14,
-    borderRadius: 28,
-    shadowColor: '#a855f7',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.4,
-    shadowRadius: 12,
-    elevation: 6,
-  },
-  startButtonText: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '700',
-  },
-  guide: {
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    paddingHorizontal: 24,
-    paddingVertical: 12,
-    borderRadius: 16,
-    gap: 6,
-  },
-  guideText: {
-    color: 'rgba(255, 255, 255, 0.6)',
-    fontSize: 12,
-    textAlign: 'center',
+  progressDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
   },
 });
